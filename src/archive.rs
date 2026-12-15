@@ -167,6 +167,10 @@ impl Archive {
             // ZIP is found by its directory at the end (it may have data in front)
             drop(f);
             a.format = Format::Zip;
+            // the directory of a spanned set (x.z01, x.z02, ..., x.zip) ends in its last part
+            if let Some(last) = volume::spanned_last(&a.path) {
+                return Self::open_with_password(last, password);
+            }
             // numbered split parts (x.zip.001, x.zip.002, ...) are one file cut in pieces
             if let Some(parts) = volume::numbered_parts(&a.path) {
                 if parts[0] != a.path {
@@ -189,6 +193,8 @@ impl Archive {
                     let mut src = volume::open_concat(&disks)?;
                     d = zip::read_directory(&mut *src, Some(&bases))?;
                     a.volumes = disks;
+                } else if d.elsewhere {
+                    return Err(Error::Corrupt("a volume of the set is missing"));
                 }
             }
             a.entries = d.entries;

@@ -50,11 +50,13 @@ fn u64le(b: &[u8], i: usize) -> u64 {
 }
 
 /// The directory of a ZIP file. `volume` is set when it belongs to a spanned set that wasn't
-/// read as one (`disk` is then the number of this, the last, disk).
+/// read as one (`disk` is then the number of this, the last, disk). `elsewhere`: the directory
+/// starts on an earlier disk, so `entries` is empty.
 pub(crate) struct Directory {
     pub entries: Vec<Entry>,
     pub volume: bool,
     pub disk: u32,
+    pub elsewhere: bool,
 }
 
 /// Reads the central directory (the file need not start with a local header: data in front
@@ -84,11 +86,18 @@ pub(crate) fn read_directory(f: &mut dyn ReadSeek, bases: Option<&[u64]>) -> Res
             None => Ok(0),
         }
     };
+    // Info-ZIP starts the directory and the ZIP64 end record wherever the data before ended
+    let elsewhere = |start: u32| {
+        (bases.is_none() && start < disk as u32).then(|| Directory { entries: Vec::new(), volume: true, disk: disk as u32, elsewhere: true })
+    };
     let mut volume = bases.is_none() && (disk != 0 || cd_disk != 0);
     let mut cd_disk = cd_disk as u32;
     // ZIP64: a locator right before the end record points to the 64-bit end record
     if at >= 20 && u32le(&tail, at - 20) == EOCD64_LOCATOR {
         let l = &tail[at - 20..at];
+        if let Some(d) = elsewhere(u32le(l, 4)) {
+            return Ok(d);
+        }
         let z64 = base(u32le(l, 4))? + u64le(l, 8);
         volume |= bases.is_none() && u32le(l, 16) > 1;
         let mut r = [0u8; 56];
@@ -102,6 +111,9 @@ pub(crate) fn read_directory(f: &mut dyn ReadSeek, bases: Option<&[u64]>) -> Res
         count = u64le(&r, 32);
         cd_size = u64le(&r, 40);
         cd_offset = u64le(&r, 48);
+    }
+    if let Some(d) = elsewhere(cd_disk) {
+        return Ok(d);
     }
     // Data in front of the archive shifts every offset; the directory ends where the end
     // record (or the ZIP64 records) begin.
@@ -227,7 +239,7 @@ pub(crate) fn read_directory(f: &mut dyn ReadSeek, bases: Option<&[u64]>) -> Res
         });
         i += total;
     }
-    Ok(Directory { entries, volume, disk: disk as u32 })
+    Ok(Directory { entries, volume, disk: disk as u32, elsewhere: false })
 }
 
 /// Whether this module can decode `e`.

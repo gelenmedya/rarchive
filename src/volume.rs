@@ -340,6 +340,17 @@ pub(crate) fn spanned_parts(last: &Path, disks: u32) -> Option<Vec<PathBuf>> {
     out.iter().all(|p| p.exists()).then_some(out)
 }
 
+/// The last part (`x.zip`) of the spanned set that `part` (`x.z01`, `x.z02`, …) is from.
+pub(crate) fn spanned_last(part: &Path) -> Option<PathBuf> {
+    let (base, ext) = part.file_name()?.to_str()?.rsplit_once('.')?;
+    let n = ext.strip_prefix(['z', 'Z'])?;
+    if n.len() < 2 || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let last = part.with_file_name(format!("{base}.{}", if ext.starts_with('Z') { "ZIP" } else { "zip" }));
+    last.exists().then_some(last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
