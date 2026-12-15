@@ -386,7 +386,7 @@ pub(crate) fn decode_chain(
         tok_tx.send(()).unwrap();
     }
     let (job_tx, job_rx) = sync_channel::<Job>(threads * 2);
-    let job_rx = Mutex::new(job_rx);
+    let job_rx = Arc::new(Mutex::new(job_rx));
     let (res_tx, res_rx) = channel::<(u64, Result<Item>)>();
     let pool = Pool::default();
     std::thread::scope(|s| {
@@ -404,7 +404,7 @@ pub(crate) fn decode_chain(
         // parsers
         for _ in 0..threads.max(1) {
             let res_tx = res_tx.clone();
-            let job_rx = &job_rx;
+            let job_rx = job_rx.clone();
             let pool = &pool;
             s.spawn(move || {
                 crate::cpu::apply_priority(priority);
@@ -423,6 +423,9 @@ pub(crate) fn decode_chain(
             });
         }
         drop(res_tx);
+        // only the parsers hold it: once they have stopped, a reader waiting to hand out a
+        // block fails instead of waiting for ever
+        drop(job_rx);
         let r = apply_all(members, reach, dec, sink, &res_rx, &tok_tx, &pool);
         // stop the others: they fail on their next send / receive
         drop(res_rx);
