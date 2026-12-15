@@ -24,7 +24,8 @@ fn sets_block_parallel() {
     // SAFETY: set before any archive is opened, in a single-test binary
     unsafe { std::env::set_var("RARCHIVE_PIPE_MIN", "0") };
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/volumes");
-    for (v, pw) in [("vol-solid.r01", None), ("vol.part2.rar", None), ("vol-enc.part2.rar", Some("parça şifresi"))] {
+    let pw = Some("parça şifresi");
+    for (v, pw) in [("vol-solid.r01", None), ("vol.part2.rar", None), ("vol-enc.part2.rar", pw), ("vol-pw.part2.rar", pw), ("vol-pw-b2.part1.rar", pw)] {
         let a = rarchive::Archive::open_with_password(dir.join(v), pw).unwrap();
         let mut c = Collect(Vec::new());
         a.extract(&mut c).unwrap_or_else(|e| panic!("{v}: {e}"));

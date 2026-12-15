@@ -260,6 +260,10 @@ impl Archive {
                                 // the last part carries the whole file's checksums
                                 prev.crc32 = e.crc32;
                                 prev.blake2sp = e.blake2sp;
+                                // and alone says whether they are mixed with the password
+                                if let (Some(p), Some(last)) = (&mut prev.crypt, &e.crypt) {
+                                    p.mac_checksums = last.mac_checksums;
+                                }
                             }
                         }
                         None => {

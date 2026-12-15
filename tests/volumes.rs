@@ -39,7 +39,9 @@ fn sets_open_from_any_volume() {
     for v in ["vol.part1.rar", "vol.part2.rar", "vol.part3.rar", "vol-solid.rar", "vol-solid.r00", "vol-solid.r01"] {
         check(v, None);
     }
-    check("vol-enc.part3.rar", Some("parça şifresi"));
+    for v in ["vol-enc.part3.rar", "vol-pw.part1.rar", "vol-pw.part3.rar", "vol-pw-b2.part2.rar"] {
+        check(v, Some("parça şifresi"));
+    }
     assert!(matches!(rarchive::Archive::open(dir().join("vol-enc.part1.rar")), Err(rarchive::Error::NeedPassword)));
 }
 
