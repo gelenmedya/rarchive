@@ -4,7 +4,7 @@
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// A piece of a member's packed data in one volume.
 #[derive(Clone, Debug)]
@@ -140,10 +140,21 @@ pub(crate) fn open_concat(paths: &[PathBuf]) -> io::Result<Box<dyn ReadSeek>> {
 }
 
 /// Files that make up one archive, read as one continuous file.
-#[derive(Clone)]
 pub(crate) struct Joined {
     /// (file, start in the whole, length)
     parts: Arc<[(PathBuf, u64, u64)]>,
+    /// Stays open for the short streams (a 7z can have one per file).
+    short: Mutex<Option<SeekBuf<Concat>>>,
+}
+
+/// Streams up to this size are read through [`Joined::short`].
+const SHORT: u64 = 256 << 10;
+
+impl Clone for Joined {
+    /// The same files, opened anew.
+    fn clone(&self) -> Joined {
+        Joined { parts: self.parts.clone(), short: Mutex::new(None) }
+    }
 }
 
 impl Joined {
@@ -155,7 +166,7 @@ impl Joined {
             parts.push((p.clone(), start, len));
             start += len;
         }
-        Ok(Joined { parts: parts.into() })
+        Ok(Joined { parts: parts.into(), short: Mutex::new(None) })
     }
 
     /// A buffered reader over the whole.
@@ -168,6 +179,14 @@ impl Joined {
 
     /// The `size` bytes from `at` on.
     pub(crate) fn stream(&self, at: u64, size: u64) -> io::Result<Box<dyn Read + Send>> {
+        if size <= SHORT {
+            let mut f = self.short.lock().unwrap();
+            let f = f.get_or_insert_with(|| SeekBuf::new(self.concat(), SHORT as usize));
+            f.seek(SeekFrom::Start(at))?;
+            let mut b = Vec::with_capacity(size as usize);
+            f.take(size).read_to_end(&mut b)?;
+            return Ok(Box::new(io::Cursor::new(b)));
+        }
         fn part<R: Read + Seek + Send + 'static>(f: R, at: u64, size: u64) -> io::Result<Box<dyn Read + Send>> {
             let mut f = BufReader::with_capacity(1 << 20, f);
             f.seek(SeekFrom::Start(at))?;
@@ -258,8 +277,8 @@ struct Concat {
     parts: Arc<[(PathBuf, u64, u64)]>,
     total: u64,
     pos: u64,
-    /// The open part: index, reader, and the reader's position in that part.
-    cur: Option<(usize, BufReader<File>, u64)>,
+    /// The open part: index, file, and the position in that file.
+    cur: Option<(usize, File, u64)>,
 }
 
 impl Read for Concat {
@@ -277,11 +296,11 @@ impl Read for Concat {
             return if i + 1 < self.parts.len() { self.read(buf) } else { Ok(0) };
         }
         if self.cur.as_ref().is_none_or(|c| c.0 != i) {
-            self.cur = Some((i, BufReader::with_capacity(1 << 20, File::open(path)?), 0));
+            self.cur = Some((i, File::open(path)?, 0));
         }
         let (_, f, fpos) = self.cur.as_mut().unwrap();
         if *fpos != at {
-            f.seek_relative(at as i64 - *fpos as i64)?;
+            f.seek(SeekFrom::Start(at))?;
             *fpos = at;
         }
         let want = buf.len().min((len - at).min(usize::MAX as u64) as usize);
@@ -383,6 +402,29 @@ mod tests {
         c.read_exact(&mut b).unwrap();
         assert_eq!(&b, b"3456");
         assert_eq!(c.seek(SeekFrom::End(-2)).unwrap(), 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streams_short_and_long_across_files() {
+        let dir = std::env::temp_dir().join(format!("rarchive-streams-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data: Vec<u8> = (0..1_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 7) as u8).collect();
+        let one = vec![dir.join("one")];
+        std::fs::write(&one[0], &data).unwrap();
+        let cut: Vec<PathBuf> = (0..4).map(|k| dir.join(format!("cut{k}"))).collect();
+        for (p, d) in cut.iter().zip(data.chunks(300_000)) {
+            std::fs::write(p, d).unwrap();
+        }
+        for paths in [&one, &cut] {
+            let j = Joined::new(paths).unwrap();
+            // in and out of order, inside a file and over its end
+            for (at, size) in [(0, 10), (299_990, 20), (5, 700_000), (299_000, SHORT), (900_000, 100_000), (10, SHORT + 1), (1_000_000, 0)] {
+                let mut b = Vec::new();
+                j.stream(at, size).unwrap().read_to_end(&mut b).unwrap();
+                assert!(b == data[at as usize..(at + size) as usize], "{size} at {at}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

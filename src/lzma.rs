@@ -682,7 +682,7 @@ impl<R: Read> LzmaReader<R> {
             }
             self.len += n;
         }
-        self.buf[self.len..].fill(0);
+        self.buf[self.len..self.len + IN_PAD].fill(0);
         Ok(())
     }
 }
