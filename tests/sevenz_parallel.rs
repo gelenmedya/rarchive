@@ -24,9 +24,15 @@ fn lzma2_pieces_in_parallel() {
     // SAFETY: set before any archive is opened, in a single-test binary
     unsafe { std::env::set_var("RARCHIVE_PIPE_MIN", "0") };
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/7z");
-    for budget in [1u64, 64 << 20] {
+    // the same archive cut into parts: pieces start and end anywhere in them
+    let tmp = std::env::temp_dir().join(format!("rarchive-pieces-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    for (i, d) in std::fs::read(dir.join("pieces.7z")).unwrap().chunks(7_001).enumerate() {
+        std::fs::write(tmp.join(format!("pieces.7z.{:03}", i + 1)), d).unwrap();
+    }
+    for (path, budget) in [dir.join("pieces.7z"), tmp.join("pieces.7z.001")].iter().flat_map(|p| [(p, 1u64), (p, 64 << 20)]) {
         // a tiny budget forces pieces to wait their turn: must not deadlock
-        let mut a = rarchive::Archive::open(dir.join("pieces.7z")).unwrap();
+        let mut a = rarchive::Archive::open(path).unwrap();
         a.set_memory_budget(budget);
         let mut c = Collect(Vec::new());
         a.extract(&mut c).unwrap();
@@ -35,4 +41,5 @@ fn lzma2_pieces_in_parallel() {
             assert_eq!(d, std::fs::read(dir.join("src").join(&n)).unwrap(), "{n}");
         }
     }
+    let _ = std::fs::remove_dir_all(&tmp);
 }

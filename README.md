@@ -17,7 +17,7 @@ manager for Windows. No C or C++ code is involved, and no UnRAR.
 | RAR 5 | Stored and compressed members, solid streams, DELTA / E8 / E8E9 / ARM filters, AES-256 with encrypted headers, volume sets, BLAKE2sp checksums |
 | RAR 1.5 – 4.x | LZ, PPMd, the standard RarVM filters, RAR 2.0 audio, AES-128 encryption, volume sets |
 | ZIP | Stored, Deflate, Deflate64, bzip2, LZMA, zstd, xz, PPMd; ZipCrypto and WinZip AES; ZIP64; split (`.zip.001`) and spanned (`.z01`) sets |
-| 7z | LZMA, LZMA2, PPMd, the BCJ family, BCJ2, Delta, Deflate, Deflate64, BZip2, Zstd; AES-256, encrypted names included |
+| 7z | LZMA, LZMA2, PPMd, the BCJ family, BCJ2, Delta, Deflate, Deflate64, BZip2, Zstd; AES-256, encrypted names included; split (`.7z.001`) sets |
 
 Not supported: RAR 1.3/1.4, the RAR 1.5/2.0 encryption, custom RarVM programs, RAR 7
 dictionaries over 4 GB, and PKWARE strong encryption. `Archive::unsupported()` tells you which

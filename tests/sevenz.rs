@@ -21,7 +21,12 @@ impl rarchive::Sink for Collect {
 }
 
 fn check(name: &str, password: Option<&str>) {
-    let a = rarchive::Archive::open_with_password(dir().join(name), password).unwrap_or_else(|e| panic!("{name}: {e}"));
+    check_at(&dir().join(name), password);
+}
+
+fn check_at(path: &Path, password: Option<&str>) {
+    let name = path.display();
+    let a = rarchive::Archive::open_with_password(path, password).unwrap_or_else(|e| panic!("{name}: {e}"));
     assert!(a.can_extract(), "{name}");
     for parallel in [false, true] {
         let mut c = Collect(Vec::new());
@@ -73,4 +78,33 @@ fn encryption() {
     assert!(matches!(rarchive::Archive::open(dir().join("aes-names.7z")), Err(rarchive::Error::NeedPassword)));
     assert!(matches!(rarchive::Archive::open_with_password(dir().join("aes-names.7z"), Some("yanlış")), Err(rarchive::Error::BadPassword)));
     check("aes-names.7z", Some("şifre"));
+}
+
+/// Cuts `name` into numbered parts in a folder of its own, like `7z a -v`; returns the parts.
+fn cut(name: &str, size: usize) -> Vec<PathBuf> {
+    let to = std::env::temp_dir().join(format!("rarchive-split-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&to).unwrap();
+    let whole = std::fs::read(dir().join(name)).unwrap();
+    let parts = whole.chunks(size).enumerate().map(|(i, d)| {
+        let p = to.join(format!("{name}.{:03}", i + 1));
+        std::fs::write(&p, d).unwrap();
+        p
+    });
+    parts.collect()
+}
+
+#[test]
+fn split_sets_open_from_any_part() {
+    let sets = ["lzma2", "lzma", "ppmd", "bcj", "bcj2", "delta", "deflate", "bzip2", "nonsolid"].map(|n| (n, None));
+    for (n, pw) in sets.into_iter().chain([("aes", Some("şifre")), ("aes-names", Some("şifre"))]) {
+        let parts = cut(&format!("{n}.7z"), 10_007);
+        assert!(parts.len() > 9);
+        for p in [&parts[0], &parts[1], &parts[parts.len() - 1]] {
+            check_at(p, pw);
+        }
+        // the directory is at the end: without a part it isn't where the first one says
+        std::fs::remove_file(&parts[4]).unwrap();
+        assert!(rarchive::Archive::open_with_password(&parts[0], pw).is_err(), "{n}: a part is missing");
+        let _ = std::fs::remove_dir_all(parts[0].parent().unwrap());
+    }
 }

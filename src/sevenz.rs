@@ -8,14 +8,13 @@
 //! A folder is a solid block: its members decode in order; separate folders decode in
 //! parallel (the archive layer treats each folder as one group).
 
-use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::io::{self, Read, SeekFrom};
 
 use sha2::{Digest, Sha256};
 
 use crate::archive::{Entry, filetime};
 use crate::error::{Error, Result};
+use crate::volume::Joined;
 
 pub(crate) const SIGNATURE: &[u8; 6] = b"7z\xBC\xAF\x27\x1C";
 
@@ -387,8 +386,8 @@ fn read_folder(b: &mut Buf) -> Result<Folder> {
 }
 
 /// Reads the archive's directory. `password` (UTF-8) opens encrypted headers.
-pub(crate) fn read_directory(path: &PathBuf, password: Option<&str>, keys: &KeyCache) -> Result<Directory> {
-    let mut f = BufReader::new(File::open(path)?);
+pub(crate) fn read_directory(src: &Joined, password: Option<&str>, keys: &KeyCache) -> Result<Directory> {
+    let mut f = src.open(8 << 10)?;
     let mut sh = [0u8; 32];
     f.read_exact(&mut sh)?;
     if &sh[..6] != SIGNATURE {
@@ -431,7 +430,7 @@ pub(crate) fn read_directory(path: &PathBuf, password: Option<&str>, keys: &KeyC
         let mut out = Vec::with_capacity(size as usize);
         // with encrypted names, garbage anywhere here means the password is wrong
         let wrong = |e: Error| if folder.encrypted() && matches!(e, Error::Corrupt(_)) { Error::BadPassword } else { e };
-        let r = decoder(path, folder, password, keys, &Ctx::SERIAL).map_err(wrong)?;
+        let r = decoder(src, folder, password, keys, &Ctx::SERIAL).map_err(wrong)?;
         r.take(size).read_to_end(&mut out).map_err(|e| io_err(e, folder.encrypted()))?;
         if folder.crc.is_some_and(|c| c != crc32fast::hash(&out)) {
             return Err(if folder.encrypted() { Error::BadPassword } else { Error::Corrupt("7z header checksum") });
@@ -641,17 +640,10 @@ fn aes_key(props: &[u8], password: &str, keys: &KeyCache) -> Result<([u8; 32], [
     Ok((key, iv))
 }
 
-/// Opens one packed stream of a folder.
-fn packed_stream(path: &PathBuf, (at, size): (u64, u64)) -> io::Result<Box<dyn Read + Send>> {
-    let mut f = BufReader::with_capacity(1 << 20, File::open(path)?);
-    f.seek(SeekFrom::Start(at))?;
-    Ok(Box::new(f.take(size)))
-}
-
 /// A reader producing the folder's main output.
-pub(crate) fn decoder(path: &PathBuf, folder: &Folder, password: Option<&str>, keys: &KeyCache, ctx: &Ctx) -> Result<Box<dyn Read + Send>> {
+pub(crate) fn decoder(src: &Joined, folder: &Folder, password: Option<&str>, keys: &KeyCache, ctx: &Ctx) -> Result<Box<dyn Read + Send>> {
     let out = folder.main_out().ok_or(Error::Corrupt("7z folder"))?;
-    stream_for_out(path, folder, out, password, keys, ctx, 0)
+    stream_for_out(src, folder, out, password, keys, ctx, 0)
 }
 
 /// How much of the machine a folder's decoder may use.
@@ -668,7 +660,7 @@ impl Ctx {
 }
 
 /// Reader for coder output stream `out` (recursing through the bind pairs).
-fn stream_for_out(path: &PathBuf, f: &Folder, out: usize, pw: Option<&str>, keys: &KeyCache, ctx: &Ctx, depth: u32) -> Result<Box<dyn Read + Send>> {
+fn stream_for_out(src: &Joined, f: &Folder, out: usize, pw: Option<&str>, keys: &KeyCache, ctx: &Ctx, depth: u32) -> Result<Box<dyn Read + Send>> {
     if depth > 32 {
         return Err(Error::Corrupt("7z coder graph"));
     }
@@ -696,12 +688,12 @@ fn stream_for_out(path: &PathBuf, f: &Folder, out: usize, pw: Option<&str>, keys
         let in_index = first_in + k;
         let r = if let Some(&(_, o)) = f.binds.iter().find(|&&(i, _)| i == in_index) {
             direct.push(None);
-            stream_for_out(path, f, o, pw, keys, ctx, depth + 1)?
+            stream_for_out(src, f, o, pw, keys, ctx, depth + 1)?
         } else {
             let p = f.packed.iter().position(|&x| x == in_index).ok_or(Error::Corrupt("7z packed stream index"))?;
             let pack = *f.pack.get(p).ok_or(Error::Corrupt("7z packed streams"))?;
             direct.push(Some(pack));
-            packed_stream(path, pack)?
+            src.stream(pack.0, pack.1)?
         };
         inputs.push(r);
     }
@@ -725,7 +717,7 @@ fn stream_for_out(path: &PathBuf, f: &Folder, out: usize, pw: Option<&str>, keys
             let dict = lzma2_dict(p);
             // a big stream with several dictionary resets decodes piece by piece in parallel
             if let (Some(pack), true) = (direct[0], ctx.threads > 1 && size >= par_min()) {
-                if let Some(par) = ParLzma2::new(path, pack, dict, ctx)? {
+                if let Some(par) = ParLzma2::new(src, pack, dict, ctx)? {
                     return Ok(Box::new(par));
                 }
             }
@@ -774,7 +766,7 @@ fn stream_for_out(path: &PathBuf, f: &Folder, out: usize, pw: Option<&str>, keys
 /// Decodes a folder, handing out its members' bytes: `each(index_in_folder, size)` is
 /// called before each substream and returns the sink for it.
 pub(crate) fn decode_folder(
-    path: &PathBuf,
+    src: &Joined,
     folder: &Folder,
     password: Option<&str>,
     keys: &KeyCache,
@@ -782,7 +774,7 @@ pub(crate) fn decode_folder(
     sizes: &[u64],
     mut member: impl FnMut(usize, &mut dyn Read) -> Result<()>,
 ) -> Result<()> {
-    let r = decoder(path, folder, password, keys, ctx)?;
+    let r = decoder(src, folder, password, keys, ctx)?;
     // big folders: decode ahead on another thread while the caller writes
     let r: Box<dyn Read> = if folder.size() >= (4 << 20).min(par_min()) && ctx.threads > 1 { Box::new(ReadAhead::new(r, ctx.priority)) } else { r };
     let mut r = r.take(folder.size());
@@ -847,7 +839,8 @@ pub(crate) fn lzma2_resets(r: &mut dyn Read) -> io::Result<Vec<(u64, u64)>> {
 
 #[doc(hidden)]
 pub fn debug_segments(path: &std::path::Path) -> Result<Vec<String>> {
-    let d = read_directory(&path.to_path_buf(), None, &std::sync::Mutex::new(Vec::new()))?;
+    let src = Joined::new(&[path.to_path_buf()])?;
+    let d = read_directory(&src, None, &std::sync::Mutex::new(Vec::new()))?;
     let mut lines = Vec::new();
     for (i, f) in d.folders.iter().enumerate() {
         let ids: Vec<String> = f.coders.iter().map(|c| format!("{:02x?}", c.id)).collect();
@@ -856,7 +849,7 @@ pub fn debug_segments(path: &std::path::Path) -> Result<Vec<String>> {
             // the LZMA2 coder's first input, when it reads a packed stream
             let first_in: usize = f.coders[..lz].iter().map(|c| c.ins).sum();
             if let Some(p) = f.packed.iter().position(|&x| x == first_in) {
-                let mut r = packed_stream(&path.to_path_buf(), f.pack[p])?;
+                let mut r = src.stream(f.pack[p].0, f.pack[p].1)?;
                 let s = lzma2_resets(&mut *r)?;
                 seg = format!("{} independent pieces, unpacked {:.1} MB", s.len() - 1, s.last().unwrap().1 as f64 / 1e6);
             }
@@ -884,7 +877,7 @@ struct Piece {
 
 /// Shared between the reader and its helper threads.
 struct ParState {
-    path: PathBuf,
+    src: Joined,
     pack_at: u64,
     dict: u32,
     pieces: Vec<Piece>,
@@ -915,8 +908,8 @@ struct ParLzma2 {
 }
 
 impl ParLzma2 {
-    fn new(path: &PathBuf, pack: (u64, u64), dict: u32, ctx: &Ctx) -> Result<Option<ParLzma2>> {
-        let mut scan = packed_stream(path, pack)?;
+    fn new(src: &Joined, pack: (u64, u64), dict: u32, ctx: &Ctx) -> Result<Option<ParLzma2>> {
+        let mut scan = src.stream(pack.0, pack.1)?;
         let Ok(resets) = lzma2_resets(&mut *scan) else { return Ok(None) };
         if resets.len() < 3 || resets[0] != (0, 0) {
             return Ok(None);
@@ -924,7 +917,7 @@ impl ParLzma2 {
         let pieces: Vec<Piece> = resets.windows(2).map(|w| Piece { pk: w[0].0, pk_len: w[1].0 - w[0].0, un_len: w[1].1 - w[0].1 }).collect();
         let n = pieces.len();
         let st = std::sync::Arc::new(ParState {
-            path: path.clone(),
+            src: src.clone(),
             pack_at: pack.0,
             dict,
             slots: (0..n).map(|_| std::sync::Mutex::new(None)).collect(),
@@ -947,14 +940,14 @@ impl ParLzma2 {
         }
         let first = st.pieces[0];
         let inline: Box<dyn Read + Send> =
-            Box::new(lzma2(Box::new(piece_input(path, pack.0, first)?), dict).take(first.un_len));
+            Box::new(lzma2(Box::new(piece_input(src, pack.0, first)?), dict).take(first.un_len));
         Ok(Some(ParLzma2 { st, cur: 0, inline: Some(inline), buf: Vec::new(), pos: 0, held: 0 }))
     }
 }
 
 /// A piece's packed bytes followed by an end-of-stream byte, so the decoder stops there.
-fn piece_input(path: &PathBuf, pack_at: u64, p: Piece) -> io::Result<impl Read + Send + use<>> {
-    Ok(packed_stream(path, (pack_at + p.pk, p.pk_len))?.chain(io::Cursor::new([0u8])))
+fn piece_input(src: &Joined, pack_at: u64, p: Piece) -> io::Result<impl Read + Send + use<>> {
+    Ok(src.stream(pack_at + p.pk, p.pk_len)?.chain(io::Cursor::new([0u8])))
 }
 
 fn helper(st: &ParState) {
@@ -976,7 +969,7 @@ fn helper(st: &ParState) {
             st.freed.notify_all();
         }
         let r = (|| -> io::Result<Vec<u8>> {
-            let mut d = lzma2(Box::new(piece_input(&st.path, st.pack_at, p)?), st.dict);
+            let mut d = lzma2(Box::new(piece_input(&st.src, st.pack_at, p)?), st.dict);
             let mut out = Vec::with_capacity(p.un_len as usize);
             let mut chunk = [0u8; 1 << 16];
             while (out.len() as u64) < p.un_len {

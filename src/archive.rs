@@ -137,7 +137,12 @@ impl Archive {
         };
         if n >= 6 && &sig[..6] == sevenz::SIGNATURE {
             drop(f);
-            let d = sevenz::read_directory(&a.path, password.filter(|p| !p.is_empty()), &a.sz_keys)?;
+            // numbered split parts (x.7z.001, x.7z.002, ...) are one file cut in pieces
+            if let Some(parts) = volume::numbered_parts(&a.path).filter(|p| p[0] == a.path) {
+                a.volumes = parts;
+            }
+            let src = volume::Joined::new(&a.volumes)?;
+            let d = sevenz::read_directory(&src, password.filter(|p| !p.is_empty()), &a.sz_keys)?;
             a.format = Format::SevenZ;
             // members without data (folders, empty files) first: the rest then sit in
             // folder order, each folder's members side by side
@@ -164,8 +169,11 @@ impl Archive {
             a.format = Format::Zip;
             // numbered split parts (x.zip.001, x.zip.002, ...) are one file cut in pieces
             if let Some(parts) = volume::numbered_parts(&a.path) {
+                if parts[0] != a.path {
+                    // only the first one says what it is
+                    return Self::open_with_password(&parts[0], password);
+                }
                 a.volumes = parts;
-                a.path = a.volumes[0].clone();
             }
             let mut src = volume::open_concat(&a.volumes)?;
             let mut d = zip::read_directory(&mut *src, None)?;
@@ -360,7 +368,7 @@ impl Archive {
             let sizes: Vec<u64> = self.entries.iter().filter(|e| e.folder == Some(fi as u32)).map(|e| e.size).collect();
             let first = self.entries.iter().find(|e| e.folder == Some(fi as u32));
             let pw = self.password_str()?;
-            return sevenz::decode_folder(&self.path, f, pw, &self.sz_keys, &sevenz::Ctx::SERIAL, &sizes[..1.min(sizes.len())], |_, r| {
+            return sevenz::decode_folder(&volume::Joined::new(&self.volumes)?, f, pw, &self.sz_keys, &sevenz::Ctx::SERIAL, &sizes[..1.min(sizes.len())], |_, r| {
                 let mut h = crc32fast::Hasher::new();
                 let mut buf = vec![0u8; 64 << 10];
                 loop {
@@ -633,7 +641,7 @@ impl Archive {
             return self.extract_zip(r, entries, sink);
         }
         if self.format == Format::SevenZ {
-            return self.extract_7z(entries, sink, parsers);
+            return self.extract_7z(r, entries, sink, parsers);
         }
         if let Some(sh) = &self.rar4 {
             return rar4::extract_chain(sh, entries, &mut r.files, &mut r.rar4, sink);
@@ -724,7 +732,7 @@ impl Archive {
         }
     }
 
-    fn extract_7z(&self, entries: &[Entry], sink: &mut dyn Sink, parsers: usize) -> Result<()> {
+    fn extract_7z(&self, r: &mut Reader, entries: &[Entry], sink: &mut dyn Sink, parsers: usize) -> Result<()> {
         let Some(fi) = entries[0].folder else {
             // members without data
             for e in entries {
@@ -742,7 +750,11 @@ impl Archive {
         let encrypted = entries.iter().any(|e| e.encrypted);
         let mut buf = vec![0u8; 256 << 10];
         let ctx = sevenz::Ctx { threads: parsers, priority: self.priority, budget: self.memory_budget };
-        sevenz::decode_folder(&self.path, folder, self.password_str()?, &self.sz_keys, &ctx, &sizes, |i, r| {
+        if r.sz_src.is_none() {
+            r.sz_src = Some(volume::Joined::new(&self.volumes)?);
+        }
+        let src = r.sz_src.as_ref().unwrap();
+        sevenz::decode_folder(src, folder, self.password_str()?, &self.sz_keys, &ctx, &sizes, |i, r| {
             let e = &entries[i];
             let want = sink.begin(e)?;
             if !want {
@@ -1004,12 +1016,14 @@ struct Reader {
     zip: Option<zip::State>,
     /// The ZIP data, opened on first use (several files for a split set).
     zip_src: Option<Box<dyn volume::ReadSeek>>,
+    /// The 7z's files (several for a split set).
+    sz_src: Option<volume::Joined>,
     rar4: Option<Box<rar4::Decoder>>,
 }
 
 impl Reader {
     fn new(volumes: &[PathBuf]) -> Reader {
-        Reader { files: volume::Files::new(volumes), dec: Unpack5::new(), zip: None, zip_src: None, rar4: None }
+        Reader { files: volume::Files::new(volumes), dec: Unpack5::new(), zip: None, zip_src: None, sz_src: None, rar4: None }
     }
 }
 

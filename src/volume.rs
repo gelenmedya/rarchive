@@ -4,6 +4,7 @@
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// A piece of a member's packed data in one volume.
 #[derive(Clone, Debug)]
@@ -135,17 +136,52 @@ impl<T: Read + Seek> ReadSeek for T {}
 
 /// Opens `paths` as one continuous file (a single path: just that file, buffered).
 pub(crate) fn open_concat(paths: &[PathBuf]) -> io::Result<Box<dyn ReadSeek>> {
-    if paths.len() == 1 {
-        return Ok(Box::new(SeekBuf::new(File::open(&paths[0])?, 256 << 10)));
+    Joined::new(paths)?.open(256 << 10)
+}
+
+/// Files that make up one archive, read as one continuous file.
+#[derive(Clone)]
+pub(crate) struct Joined {
+    /// (file, start in the whole, length)
+    parts: Arc<[(PathBuf, u64, u64)]>,
+}
+
+impl Joined {
+    pub(crate) fn new(paths: &[PathBuf]) -> io::Result<Joined> {
+        let mut parts = Vec::with_capacity(paths.len());
+        let mut start = 0u64;
+        for p in paths {
+            let len = std::fs::metadata(p)?.len();
+            parts.push((p.clone(), start, len));
+            start += len;
+        }
+        Ok(Joined { parts: parts.into() })
     }
-    let mut parts = Vec::with_capacity(paths.len());
-    let mut start = 0u64;
-    for p in paths {
-        let len = std::fs::metadata(p)?.len();
-        parts.push((p.clone(), start, len));
-        start += len;
+
+    /// A buffered reader over the whole.
+    pub(crate) fn open(&self, buffer: usize) -> io::Result<Box<dyn ReadSeek>> {
+        if let [(path, ..)] = &self.parts[..] {
+            return Ok(Box::new(SeekBuf::new(File::open(path)?, buffer)));
+        }
+        Ok(Box::new(SeekBuf::new(self.concat(), buffer)))
     }
-    Ok(Box::new(SeekBuf::new(Concat { parts, total: start, pos: 0, cur: None }, 256 << 10)))
+
+    /// The `size` bytes from `at` on.
+    pub(crate) fn stream(&self, at: u64, size: u64) -> io::Result<Box<dyn Read + Send>> {
+        fn part<R: Read + Seek + Send + 'static>(f: R, at: u64, size: u64) -> io::Result<Box<dyn Read + Send>> {
+            let mut f = BufReader::with_capacity(1 << 20, f);
+            f.seek(SeekFrom::Start(at))?;
+            Ok(Box::new(f.take(size)))
+        }
+        match &self.parts[..] {
+            [(path, ..)] => part(File::open(path)?, at, size),
+            _ => part(self.concat(), at, size),
+        }
+    }
+
+    fn concat(&self) -> Concat {
+        Concat { total: self.parts.last().map_or(0, |(_, start, len)| start + len), parts: self.parts.clone(), pos: 0, cur: None }
+    }
 }
 
 /// A buffered reader whose seeks keep the buffer when the target is inside it. `BufReader`
@@ -218,8 +254,8 @@ impl<R: Read + Seek> Seek for SeekBuf<R> {
 
 /// Several files read as one: split archives.
 struct Concat {
-    /// (file, start in the whole, length)
-    parts: Vec<(PathBuf, u64, u64)>,
+    /// As in [`Joined`].
+    parts: Arc<[(PathBuf, u64, u64)]>,
     total: u64,
     pos: u64,
     /// The open part: index, reader, and the reader's position in that part.
