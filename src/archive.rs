@@ -148,7 +148,7 @@ impl Archive {
             // folder order, each folder's members side by side
             let (mut entries, data): (Vec<Entry>, Vec<Entry>) = d.entries.into_iter().partition(|e| e.folder.is_none());
             entries.extend(data);
-            a.solid = d.folders.iter().enumerate().any(|(i, _)| entries.iter().filter(|e| e.folder == Some(i as u32)).count() > 1);
+            a.solid = entries.windows(2).any(|w| w[0].folder.is_some() && w[0].folder == w[1].folder);
             a.entries = entries;
             a.folders = d.folders;
             return Ok(a);
@@ -372,11 +372,12 @@ impl Archive {
     pub fn verify_password(&self) -> Result<()> {
         if self.format == Format::SevenZ {
             // no check value: decode the smallest encrypted folder's first member
-            let Some((fi, f)) = self.folders.iter().enumerate().filter(|(_, f)| f.supported() && self.entries.iter().any(|e| e.folder == Some(0) || e.encrypted)).filter(|(i, _)| self.entries.iter().any(|e| e.folder == Some(*i as u32) && e.encrypted)).min_by_key(|(_, f)| f.size()) else {
+            let encrypted = self.entries.iter().filter(|e| e.encrypted).filter_map(|e| Some((e.folder?, self.folders.get(e.folder? as usize)?)));
+            let Some((fi, f)) = encrypted.filter(|(_, f)| f.supported()).min_by_key(|(_, f)| f.size()) else {
                 return Ok(());
             };
-            let sizes: Vec<u64> = self.entries.iter().filter(|e| e.folder == Some(fi as u32)).map(|e| e.size).collect();
-            let first = self.entries.iter().find(|e| e.folder == Some(fi as u32));
+            let sizes: Vec<u64> = self.entries.iter().filter(|e| e.folder == Some(fi)).map(|e| e.size).collect();
+            let first = self.entries.iter().find(|e| e.folder == Some(fi));
             let pw = self.password_str()?;
             return sevenz::decode_folder(&volume::Joined::new(&self.volumes)?, f, pw, &self.sz_keys, &sevenz::Ctx::SERIAL, &sizes[..1.min(sizes.len())], |_, r| {
                 let mut h = crc32fast::Hasher::new();

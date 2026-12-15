@@ -65,6 +65,8 @@ fn every_coder() {
     for n in ["lzma2", "lzma", "ppmd", "bcj", "bcj2", "delta", "deflate", "bzip2", "nonsolid"] {
         check(&format!("{n}.7z"), None);
     }
+    let solid = |n: &str| rarchive::Archive::open(dir().join(n)).unwrap().is_solid();
+    assert!(solid("lzma2.7z") && !solid("nonsolid.7z"));
 }
 
 #[test]

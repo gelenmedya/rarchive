@@ -192,15 +192,14 @@ pub(crate) fn open(path: &Path, password: Option<&[u8]>) -> Result<Opened> {
 /// yet the compressed members around it continue one decoder state: marking it keeps the
 /// group (which decodes in order, on one thread) from being cut in two.
 fn chain_stored_members(entries: &mut [Entry]) {
-    let n = entries.len();
-    for i in 0..n {
-        let e = &entries[i];
-        if e.is_dir || e.solid || e.method != 0 || !entries[..i].iter().any(|p| !p.is_dir && p.method != 0) {
-            continue;
-        }
-        let next = entries[i + 1..].iter().find(|x| !x.is_dir && x.method != 0);
-        if next.is_some_and(|x| x.solid) {
-            entries[i].solid = true;
+    let Some(first) = entries.iter().position(|e| !e.is_dir && e.method != 0) else { return };
+    // from the end: whether the next compressed member is solid
+    let mut next_solid = false;
+    for e in entries[first..].iter_mut().rev().filter(|e| !e.is_dir) {
+        if e.method != 0 {
+            next_solid = e.solid;
+        } else if next_solid {
+            e.solid = true;
         }
     }
 }
