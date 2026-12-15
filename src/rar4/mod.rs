@@ -19,7 +19,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::archive::{Entry, Sink};
+use crate::archive::{Entry, Sink, next_wanted};
 use crate::crypto;
 use crate::error::{Error, Result};
 use crate::volume::{self, Naming, Part};
@@ -657,26 +657,22 @@ fn chain(sh: &Shared, entries: &[Entry], files: &mut volume::Files, dec: &mut De
         }
         keys.push(ks);
     }
+    let mut wanted = next_wanted(entries, 0, sink)?;
+    if wanted.is_none() {
+        return Ok(());
+    }
     let total: u64 = entries.iter().filter(|e| !e.is_dir && e.method != 0).map(|e| e.size).sum();
     if total > 0 {
         dec.win.reserve(total);
     }
-    for (i, e) in entries.iter().enumerate() {
-        let want = sink.begin(e)?;
-        if e.is_dir {
-            sink.end(e)?;
-            continue;
-        }
+    for (i, e) in entries.iter().enumerate().filter(|(_, e)| !e.is_dir) {
+        let Some(w) = wanted else { break };
+        let want = i == w;
         let later = entries[i + 1..].iter().any(|n| !n.is_dir && n.solid);
-        if !want && !later {
-            continue;
-        }
         let mut crc = crc32fast::Hasher::new();
         let mut out = |d: &[u8]| -> Result<()> {
             crc.update(d);
-            if want {
-                sink.data(d)?;
-            }
+            sink.data(if want { d } else { &[] })?;
             Ok(())
         };
         let res = if e.encrypted && keys[i].windows(2).all(|w| Arc::ptr_eq(&w[0], &w[1])) {
@@ -698,6 +694,7 @@ fn chain(sh: &Shared, entries: &[Entry], files: &mut volume::Files, dec: &mut De
         }
         if want {
             sink.end(e)?;
+            wanted = next_wanted(entries, i + 1, sink)?;
         }
     }
     Ok(())

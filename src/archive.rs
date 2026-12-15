@@ -100,8 +100,10 @@ pub struct Archive {
 /// Receives extracted data, file by file.
 pub trait Sink {
     /// Called before a member's data. Return `false` to discard it (a solid archive still
-    /// has to decode it for the members after it).
+    /// has to decode it for the members after it, up to the last wanted one).
     fn begin(&mut self, entry: &Entry) -> std::io::Result<bool>;
+    /// The member's next bytes. Empty while members in front of it are decoded: an error
+    /// (a cancel) stops those too.
     fn data(&mut self, bytes: &[u8]) -> std::io::Result<()>;
     /// Called after the data was checked against the stored checksum.
     fn end(&mut self, entry: &Entry) -> std::io::Result<()>;
@@ -392,7 +394,7 @@ impl Archive {
                 if first.and_then(|e| e.crc32).is_some_and(|c| c != h.finalize()) {
                     return Err(Error::BadPassword);
                 }
-                Ok(())
+                Ok(true)
             })
             .map_err(|e| if matches!(e, Error::Corrupt(_)) { Error::BadPassword } else { e });
         }
@@ -689,6 +691,8 @@ impl Archive {
                 return Err(Error::Corrupt("a volume of the set is missing"));
             }
         }
+        let mut wanted = next_wanted(entries, 0, sink)?;
+        let Some(first) = wanted else { return Ok(()) };
         r.dec.set_group_size(entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum());
         let packed: u64 = entries.iter().map(|e| e.packed_size).sum();
         if parsers > 1 && packed >= pipe_min() && entries.iter().any(|e| !e.is_dir && e.method != 0) {
@@ -705,20 +709,13 @@ impl Archive {
                     crypt: e.crypt.as_ref().zip(keys[i].as_ref()).map(|(p, k)| (k.key, p.iv)),
                 })
                 .collect();
-            let mut a = Adapt { entries, keys: &keys, sink, want: false, crc: Check::new(&entries[0]) };
+            let mut a = Adapt { entries, keys: &keys, sink, wanted: first, want: false, crc: Check::new(&entries[0]) };
             return unpack5::decode_chain(&self.volumes, &members, reach, parsers, self.priority, &mut r.dec, &mut a);
         }
         let (files, dec) = (&mut r.files, &mut r.dec);
-        for (i, e) in entries.iter().enumerate() {
-            let want = sink.begin(e)?;
-            if e.is_dir {
-                sink.end(e)?;
-                continue;
-            }
-            let needed_later = entries[i + 1..].iter().any(|n| !n.is_dir && n.solid);
-            if !want && !needed_later {
-                continue;
-            }
+        for (i, e) in entries.iter().enumerate().filter(|(_, e)| !e.is_dir) {
+            let Some(w) = wanted else { break };
+            let want = i == w;
             let raw = files.reader(&e.parts);
             let mut src: Box<dyn Read + '_> = match (&e.crypt, &keys[i]) {
                 (Some(p), Some(k)) => Box::new(crypto::DecryptReader::new(raw, &k.key, &p.iv)),
@@ -727,9 +724,7 @@ impl Archive {
             let mut crc = Check::new(e);
             let mut out = |d: &[u8]| -> Result<()> {
                 crc.update(d);
-                if want {
-                    sink.data(d)?;
-                }
+                sink.data(if want { d } else { &[] })?;
                 Ok(())
             };
             let r = if e.method == 0 {
@@ -742,6 +737,7 @@ impl Archive {
             check_crc(e, keys[i].as_deref(), crc)?;
             if want {
                 sink.end(e)?;
+                wanted = next_wanted(entries, i + 1, sink)?;
             }
         }
         Ok(())
@@ -771,6 +767,10 @@ impl Archive {
         if !folder.supported() {
             return Err(Error::Unsupported("7z coder"));
         }
+        let mut wanted = next_wanted(entries, 0, sink)?;
+        if wanted.is_none() {
+            return Ok(());
+        }
         let sizes: Vec<u64> = entries.iter().map(|e| e.size).collect();
         let encrypted = entries.iter().any(|e| e.encrypted);
         let mut buf = vec![0u8; 256 << 10];
@@ -781,10 +781,7 @@ impl Archive {
         let src = r.sz_src.as_ref().unwrap();
         sevenz::decode_folder(src, folder, self.password_str()?, &self.sz_keys, &ctx, &sizes, |i, r| {
             let e = &entries[i];
-            let want = sink.begin(e)?;
-            if !want {
-                return Ok(());
-            }
+            let want = wanted == Some(i);
             let mut crc = crc32fast::Hasher::new();
             let mut got = 0u64;
             loop {
@@ -792,9 +789,16 @@ impl Archive {
                 if n == 0 {
                     break;
                 }
+                if !want {
+                    sink.data(&[])?;
+                    continue;
+                }
                 got += n as u64;
                 crc.update(&buf[..n]);
                 sink.data(&buf[..n])?;
+            }
+            if !want {
+                return Ok(true);
             }
             if got != e.size {
                 return Err(if encrypted { Error::BadPassword } else { Error::Corrupt("7z data ends early") });
@@ -803,7 +807,8 @@ impl Archive {
                 return Err(if encrypted { Error::BadPassword } else { Error::BadChecksum(e.name.clone()) });
             }
             sink.end(e)?;
-            Ok(())
+            wanted = next_wanted(entries, i + 1, sink)?;
+            Ok(wanted.is_some())
         })
     }
 
@@ -838,6 +843,19 @@ impl Archive {
         }
         Ok(())
     }
+}
+
+/// The next member from `from` on that the sink wants. Folders on the way are handed over.
+pub(crate) fn next_wanted(entries: &[Entry], from: usize, sink: &mut dyn Sink) -> Result<Option<usize>> {
+    for (i, e) in entries.iter().enumerate().skip(from) {
+        let want = sink.begin(e)?;
+        if e.is_dir {
+            sink.end(e)?;
+        } else if want {
+            return Ok(Some(i));
+        }
+    }
+    Ok(None)
 }
 
 /// Groups with less packed data than this decode on one thread
@@ -1006,35 +1024,36 @@ struct Adapt<'a> {
     entries: &'a [Entry],
     keys: &'a [Option<std::sync::Arc<crypto::Keys>>],
     sink: &'a mut dyn Sink,
+    /// The next member the sink wants, and whether it is the current one.
+    wanted: usize,
     want: bool,
     crc: Check,
 }
 
 impl MemberSink for Adapt<'_> {
     fn begin(&mut self, i: usize) -> Result<()> {
-        self.want = self.sink.begin(&self.entries[i])?;
+        self.want = i == self.wanted;
         self.crc = Check::new(&self.entries[i]);
         Ok(())
     }
     fn data(&mut self, d: &[u8]) -> Result<()> {
         self.crc.update(d);
-        if self.want {
-            self.sink.data(d)?;
-        }
+        self.sink.data(if self.want { d } else { &[] })?;
         Ok(())
     }
-    fn end(&mut self, i: usize) -> Result<()> {
+    fn end(&mut self, i: usize) -> Result<bool> {
         let e = &self.entries[i];
         if e.is_dir {
-            self.sink.end(e)?;
-            return Ok(());
+            return Ok(true);
         }
         let crc = std::mem::replace(&mut self.crc, Check::new(e));
         check_crc(e, self.keys[i].as_deref(), crc)?;
         if self.want {
             self.sink.end(e)?;
+            let Some(w) = next_wanted(self.entries, i + 1, self.sink)? else { return Ok(false) };
+            self.wanted = w;
         }
-        Ok(())
+        Ok(true)
     }
 }
 

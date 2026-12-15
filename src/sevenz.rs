@@ -763,8 +763,8 @@ fn stream_for_out(src: &Joined, f: &Folder, out: usize, pw: Option<&str>, keys: 
     Ok(r)
 }
 
-/// Decodes a folder, handing out its members' bytes: `each(index_in_folder, size)` is
-/// called before each substream and returns the sink for it.
+/// Decodes a folder, handing out its members' bytes: `member(index_in_folder, reader)` is
+/// called for each one and says whether to go on to the next.
 pub(crate) fn decode_folder(
     src: &Joined,
     folder: &Folder,
@@ -772,7 +772,7 @@ pub(crate) fn decode_folder(
     keys: &KeyCache,
     ctx: &Ctx,
     sizes: &[u64],
-    mut member: impl FnMut(usize, &mut dyn Read) -> Result<()>,
+    mut member: impl FnMut(usize, &mut dyn Read) -> Result<bool>,
 ) -> Result<()> {
     let r = decoder(src, folder, password, keys, ctx)?;
     // big folders: decode ahead on another thread while the caller writes
@@ -780,7 +780,9 @@ pub(crate) fn decode_folder(
     let mut r = r.take(folder.size());
     for (i, &n) in sizes.iter().enumerate() {
         let mut part = (&mut r).take(n);
-        member(i, &mut part)?;
+        if !member(i, &mut part)? {
+            break;
+        }
         // whatever the sink didn't read
         io::copy(&mut part, &mut io::sink()).map_err(|e| io_err(e, folder.encrypted()))?;
     }

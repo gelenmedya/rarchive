@@ -344,7 +344,8 @@ pub(crate) struct Member {
 pub(crate) trait MemberSink {
     fn begin(&mut self, i: usize) -> Result<()>;
     fn data(&mut self, d: &[u8]) -> Result<()>;
-    fn end(&mut self, i: usize) -> Result<()>;
+    /// `false`: no later member is wanted.
+    fn end(&mut self, i: usize) -> Result<bool>;
 }
 
 enum Item {
@@ -541,7 +542,9 @@ fn apply_all(
                     if !m.is_dir && !m.stored {
                         dec.finish_file(&mut out)?;
                     }
-                    sink.end(i)?;
+                    if !sink.end(i)? {
+                        return Ok(());
+                    }
                     done += 1;
                 }
             }
