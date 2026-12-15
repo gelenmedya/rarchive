@@ -534,9 +534,11 @@ impl Archive {
     pub fn extract_parallel<S: Sink + Send>(&self, threads: usize, make_sink: impl Fn() -> S + Sync) -> Result<()> {
         self.prepare_keys(threads)?;
         let packed = |c: &std::ops::Range<usize>| self.entries[c.clone()].iter().map(|e| e.packed_size).sum::<u64>();
-        let mut chains = self.chains();
-        // biggest first, so a large member doesn't start last
+        let (mut chains, small): (Vec<_>, Vec<_>) = self.chains().into_iter().partition(|c| packed(c) >= SMALL);
+        // biggest first, so a large member doesn't start last; then the small ones, in archive order
         chains.sort_by_key(|c| std::cmp::Reverse(packed(c)));
+        let big = chains.len();
+        chains.extend(small);
         // A group that is a big share of the work would leave the other threads idle at
         // the end: it gets parser threads in proportion to its share (a solid archive,
         // one group, gets them all).
@@ -551,7 +553,16 @@ impl Archive {
             ((share * threads as f64 * 2.0).round() as usize).min(threads)
         };
         let threads = threads.clamp(1, chains.len().max(1));
-        let next = std::sync::atomic::AtomicUsize::new(0);
+        let next = std::sync::Mutex::new(0);
+        // A worker takes several small neighbours at once, fewer towards the end: it reads them
+        // from one buffer, and the workers don't all create files in the same folder.
+        let take = || {
+            let mut next = next.lock().unwrap();
+            let at = *next;
+            let left = chains.len() - at;
+            *next += if at < big { 1 } else { (left / (threads * 4)).clamp(1, 64).min(left) };
+            at..*next
+        };
         let budget = Budget { used: std::sync::Mutex::new(0), freed: std::sync::Condvar::new(), max: self.memory_budget };
         let failed = std::sync::Mutex::new(None::<Error>);
         std::thread::scope(|s| {
@@ -561,9 +572,12 @@ impl Archive {
                     let work = || -> Result<()> {
                         let mut r = Reader::new(&self.volumes);
                         let mut sink = make_sink();
+                        let mut mine = 0..0;
                         loop {
-                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(c) = chains.get(i) else { return Ok(()) };
+                            if mine.is_empty() {
+                                mine = take();
+                            }
+                            let Some(c) = mine.next().map(|i| &chains[i]) else { return Ok(()) };
                             if failed.lock().unwrap().is_some() {
                                 return Ok(());
                             }
@@ -832,6 +846,10 @@ fn pipe_min() -> u64 {
     static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("RARCHIVE_PIPE_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(4 << 20))
 }
+
+/// Groups with less packed data than this (what the ZIP reader buffers) are extracted in archive
+/// order: in any other, each one would fill a read buffer of its own.
+const SMALL: u64 = 256 << 10;
 
 /// Windows up to this size stay allocated between groups (reuse beats reallocating).
 const KEEP_WINDOW: usize = 8 << 20;
