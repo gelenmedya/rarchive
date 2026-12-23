@@ -34,6 +34,47 @@ const fn crc_table() -> [u32; 256] {
 }
 static CRC: [u32; 256] = crc_table();
 
+// Tables for `Keys::decrypt_buf`.
+//
+// The keystream byte depends only on bits 2..15 of key 2 (bit 1 is forced on, and t*(t^1) is the
+// same for t = 4a+2 and t = 4a+3), so it is one load from a 16 KB table. Key 2 is kept rotated
+// right by two bits, which makes that index a single AND; the CRC table is rotated the same way
+// so key 2 never has to be rotated back on the critical path.
+const fn keystream_table() -> [u8; 16384] {
+    let mut t = [0u8; 16384];
+    let mut i = 0;
+    while i < 16384 {
+        let v = ((i as u32) << 2) | 2;
+        t[i] = ((v * (v ^ 1)) >> 8) as u8;
+        i += 1;
+    }
+    t
+}
+static KEYSTREAM: [u8; 16384] = keystream_table();
+
+/// The low byte of `CRC[keystream byte]`, all that key 1 needs of it.
+const fn keystream_crc_low_table() -> [u8; 16384] {
+    let mut t = [0u8; 16384];
+    let mut i = 0;
+    while i < 16384 {
+        t[i] = CRC[KEYSTREAM[i] as usize] as u8;
+        i += 1;
+    }
+    t
+}
+static KEYSTREAM_CRC_LOW: [u8; 16384] = keystream_crc_low_table();
+
+const fn crc_rotated_table() -> [u32; 256] {
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = CRC[i].rotate_right(2);
+        i += 1;
+    }
+    t
+}
+static CRC_ROTATED: [u32; 256] = crc_rotated_table();
+
 #[derive(Clone)]
 struct Keys([u32; 3]);
 
@@ -58,6 +99,37 @@ impl Keys {
         let p = c ^ (t.wrapping_mul(t ^ 1) >> 8) as u8;
         self.update(p);
         p
+    }
+
+    /// Decrypts `buf` in place; the same result as `decrypt` byte by byte, about twice as fast.
+    ///
+    /// ZipCrypto can't run in parallel inside a member (each key update needs the plain byte just
+    /// made), so the time of the longest dependency chain per byte is the speed limit. Two things
+    /// shorten it. CRC-32 is linear: the new key 0, `CRC[(k0 ^ p) & 0xff] ^ (k0 >> 8)` with
+    /// `p = c ^ ks`, splits into `CRC[(k0 ^ c) & 0xff] ^ (k0 >> 8)`, which doesn't wait for the
+    /// keystream byte, and `CRC[ks]`, looked up from it. And everything that only needs the previous
+    /// keys is computed beside the chain. What is left per byte: AND, table load, XOR, multiply,
+    /// add, shift, XOR, table load, XOR.
+    fn decrypt_buf(&mut self, buf: &mut [u8]) {
+        let [mut k0, mut k1, k2] = self.0;
+        let mut r = k2.rotate_right(2);
+        for b in buf.iter_mut() {
+            let c = *b as u32;
+            // only need the previous keys: off the critical path
+            let a = (k0 >> 8) ^ CRC[((k0 ^ c) & 0xff) as usize];
+            let k2 = r.rotate_left(2);
+            let k2_shifted = (k2 >> 8).rotate_right(2);
+            let k1_part = k1.wrapping_mul(134_775_813).wrapping_add(1);
+            // the critical path
+            let idx = (r & 0x3fff) as usize;
+            let ks = KEYSTREAM[idx];
+            *b = c as u8 ^ ks;
+            let k0_low = (a as u8 ^ KEYSTREAM_CRC_LOW[idx]) as u32;
+            k1 = k1_part.wrapping_add(k0_low.wrapping_mul(134_775_813));
+            r = CRC_ROTATED[((k2 ^ (k1 >> 24)) & 0xff) as usize] ^ k2_shifted;
+            k0 = a ^ CRC[ks as usize];
+        }
+        self.0 = [k0, k1, r.rotate_left(2)];
     }
 }
 
@@ -88,9 +160,7 @@ impl<R: Read> ZipCryptoReader<R> {
 impl<R: Read> Read for ZipCryptoReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
-        for b in &mut buf[..n] {
-            *b = self.keys.decrypt(*b);
-        }
+        self.keys.decrypt_buf(&mut buf[..n]);
         Ok(n)
     }
 }
@@ -222,6 +292,35 @@ impl<R: Read> Read for AesReader<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The table version gives the same bytes and keys as the plain one, also across reads of
+    /// odd lengths (the keys carry over from one call to the next).
+    #[test]
+    fn zipcrypto_tables_match_the_plain_algorithm() {
+        let mut data = vec![0u8; 300_007];
+        let mut x = 0x9e37_79b9u32;
+        for b in &mut data {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = x as u8;
+        }
+        for pw in [&b""[..], b"x", b"p\xc3\xa4sswort!"] {
+            let mut plain = Keys::new(pw);
+            let want: Vec<u8> = data.iter().map(|&c| plain.decrypt(c)).collect();
+            let mut fast = Keys::new(pw);
+            let mut got = data.clone();
+            let (mut at, mut step) = (0, 1);
+            while at < got.len() {
+                let n = step.min(got.len() - at);
+                fast.decrypt_buf(&mut got[at..at + n]);
+                at += n;
+                step = step * 3 + 1;
+            }
+            assert_eq!(got, want);
+            assert_eq!(fast.0, plain.0);
+        }
+    }
 
     #[test]
     fn pbkdf2_sha1_rfc6070() {
