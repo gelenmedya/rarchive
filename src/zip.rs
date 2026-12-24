@@ -119,7 +119,19 @@ pub(crate) fn read_directory(f: &mut dyn ReadSeek, bases: Option<&[u64]>) -> Res
     // record (or the ZIP64 records) begin.
     let cd_end = if at >= 20 && u32le(&tail, at - 20) == EOCD64_LOCATOR { eocd_pos - 20 - 56 } else { eocd_pos };
     let cd_offset = base(cd_disk)? + cd_offset;
-    let shift = if bases.is_some() { 0 } else { cd_end.checked_sub(cd_offset + cd_size).unwrap_or(0) };
+    let mut shift = if bases.is_some() { 0 } else { cd_end.checked_sub(cd_offset + cd_size).unwrap_or(0) };
+    // A gap between the directory and the end record is not always data in front: a file whose tail was written twice (an end
+    // record, some bytes, a second copy of the directory and of the end record) has its directory right where the record says,
+    // and shifting by the gap read the second copy and looked for every local header that far past it ("local header" for a zip
+    // that WinRAR and 7-Zip open, Discord 2026-12-24). The stated offset wins when a directory starts there.
+    if shift > 0 && cd_size >= 4 && cd_offset + 4 <= len {
+        let mut sig = [0u8; 4];
+        f.seek(SeekFrom::Start(cd_offset))?;
+        f.read_exact(&mut sig)?;
+        if u32::from_le_bytes(sig) == CENTRAL {
+            shift = 0;
+        }
+    }
     if cd_size > len || count > cd_size / 46 + 1 {
         return Err(Error::Corrupt("central directory size"));
     }
@@ -455,6 +467,65 @@ fn cp437(b: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// One stored member `a.txt` = "hi", its directory and end record; `tail` is written after the end record.
+    fn stored_zip(prefix: &[u8]) -> Vec<u8> {
+        let crc = crc32fast::hash(b"hi");
+        let mut z = prefix.to_vec();
+        let local = z.len() as u32 - prefix.len() as u32;
+        z.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        z.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        z.extend_from_slice(&crc.to_le_bytes());
+        z.extend_from_slice(&2u32.to_le_bytes());
+        z.extend_from_slice(&2u32.to_le_bytes());
+        z.extend_from_slice(&5u16.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(b"a.txthi");
+        let cd_start = z.len() as u32 - prefix.len() as u32;
+        z.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        z.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        z.extend_from_slice(&crc.to_le_bytes());
+        z.extend_from_slice(&2u32.to_le_bytes());
+        z.extend_from_slice(&2u32.to_le_bytes());
+        z.extend_from_slice(&5u16.to_le_bytes());
+        z.extend_from_slice(&[0; 12]);
+        z.extend_from_slice(&local.to_le_bytes());
+        z.extend_from_slice(b"a.txt");
+        let cd_size = z.len() as u32 - prefix.len() as u32 - cd_start;
+        z.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        z.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0]);
+        z.extend_from_slice(&cd_size.to_le_bytes());
+        z.extend_from_slice(&cd_start.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z
+    }
+
+    fn first_data(z: Vec<u8>) -> Vec<u8> {
+        let mut f = std::io::Cursor::new(z);
+        let dir = super::read_directory(&mut f, None).expect("directory");
+        let e = &dir.entries[0];
+        super::seek_data(&mut f, e).expect("local header");
+        let mut two = [0u8; 2];
+        std::io::Read::read_exact(&mut f, &mut two).unwrap();
+        two.to_vec()
+    }
+
+    #[test]
+    fn data_in_front_still_shifts_the_offsets() {
+        assert_eq!(first_data(stored_zip(b"MZ self-extractor stub")), b"hi");
+    }
+
+    #[test]
+    fn a_tail_written_twice_keeps_the_stated_directory() {
+        // as MLWapp2.6.zip: the end record, some bytes, a second copy of the directory and of the end record
+        let mut z = stored_zip(b"");
+        let eocd = z.len() - 22;
+        let cd = u32::from_le_bytes(z[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+        let copy = z[cd..].to_vec();
+        z.extend_from_slice(&[0xAB; 381]);
+        z.extend_from_slice(&copy);
+        assert_eq!(first_data(z), b"hi");
+    }
+
     #[test]
     fn cp437_table_is_complete() {
         assert_eq!(super::cp437(&[0x80, 0xff, b'a']), "Ç\u{a0}a");
