@@ -537,6 +537,7 @@ fn read_files(b: &mut Buf, s: &Streams) -> Result<Vec<Entry>> {
             blake2sp: None,
             encrypted: false,
             is_link: attr & 0x8000 != 0 && (attr >> 16) & 0o170000 == 0o120000,
+            link: None,
             method: 0,
             algo: 0,
             solid: false,

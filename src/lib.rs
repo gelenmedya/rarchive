@@ -34,7 +34,7 @@ mod volume;
 mod zip;
 mod zipcrypt;
 
-pub use archive::{Archive, Entry, Sink};
+pub use archive::{Archive, Entry, Link, LinkKind, Sink};
 pub use cpu::{Priority, available_memory, memory_budget, threads};
 #[doc(hidden)]
 pub use rar4::debug_counters;
