@@ -42,6 +42,9 @@ pub struct Entry {
     /// A symbolic link, junction or hard link (a redirection record): its data is not
     /// file content.
     pub is_link: bool,
+    /// RAR 5: what the link is and where it points, which only its header says. `None` for the
+    /// links of the other formats: their target is the member's data.
+    pub link: Option<Link>,
     /// Compression method, in the format's own numbering (RAR: 0 stored, 1-5; ZIP: 0
     /// stored, 8 Deflate, ...).
     pub method: u16,
@@ -64,6 +67,26 @@ pub struct Entry {
     pub(crate) zip: Option<Box<zip::Extra>>,
     /// 7z: the folder (solid block) holding the data; `data_offset` is the offset in it.
     pub(crate) folder: Option<u32>,
+}
+
+/// Where a RAR 5 link points, as stored: nothing is checked, so it can lead anywhere.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub kind: LinkKind,
+    /// A path from the link's folder, or an absolute one. For a hard link and a file copy: the
+    /// name of another member.
+    pub target: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LinkKind {
+    UnixSymlink,
+    WindowsSymlink,
+    Junction,
+    HardLink,
+    /// The same content as another member, stored once.
+    FileCopy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1103,6 +1126,7 @@ fn parse_file(c: &mut Cursor, extra: &[u8]) -> Result<Entry> {
         blake2sp: None,
         encrypted: false,
         is_link: false,
+        link: None,
         method: ((comp >> 7) & 7) as u16,
         algo,
         solid: comp & 0x40 != 0,
@@ -1135,7 +1159,24 @@ fn parse_file(c: &mut Cursor, extra: &[u8]) -> Result<Entry> {
                     e.crypt = Some(Box::new(crypto::Params { kdf_log, salt, iv, check, mac_checksums: fl & 2 != 0 }));
                 }
             }
-            5 => e.is_link = true,
+            5 => {
+                e.is_link = true;
+                // kind, flags, the target's length and the target (a damaged record: a link to nowhere)
+                e.link = (|| {
+                    let kind = match x.vint().ok()? {
+                        1 => LinkKind::UnixSymlink,
+                        2 => LinkKind::WindowsSymlink,
+                        3 => LinkKind::Junction,
+                        4 => LinkKind::HardLink,
+                        5 => LinkKind::FileCopy,
+                        _ => return None,
+                    };
+                    x.vint().ok()?;
+                    let len = usize::try_from(x.vint().ok()?).ok()?;
+                    let target = extra.get(x.i..x.i.checked_add(len)?.min(end)).filter(|t| t.len() == len)?;
+                    Some(Link { kind, target: String::from_utf8(target.to_vec()).ok()? })
+                })();
+            }
             3 => {
                 // high-precision times: flags, then mtime / ctime / atime as present
                 let tflags = x.vint()?;
