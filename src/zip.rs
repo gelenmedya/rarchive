@@ -237,6 +237,7 @@ pub(crate) fn read_directory(f: &mut dyn ReadSeek, bases: Option<&[u64]>) -> Res
             blake2sp: None,
             encrypted: flags & 1 != 0,
             is_link,
+            link: None,
             method,
             algo: 0,
             solid: false,

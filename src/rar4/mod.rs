@@ -414,6 +414,7 @@ fn parse_file(b: &Block) -> Result<(Entry, Option<[u8; 8]>, u64)> {
         blake2sp: None,
         encrypted,
         is_link,
+        link: None,
         method: u16::from(method.saturating_sub(0x30)),
         algo: unp_ver,
         solid: flags & 0x10 != 0,
